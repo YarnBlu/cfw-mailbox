@@ -1,0 +1,579 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Download, ShieldAlert, Trash2 } from "lucide-react";
+import { useEffect, useState } from "react";
+import { toast } from "sonner";
+import {
+	type BlockedSender,
+	type FilterActions,
+	type Label,
+	type MailboxSettings,
+	type MailboxUsage,
+	type MailFilter,
+	UNDO_SEND_CHOICES,
+	type VacationSettings,
+} from "../../../shared/api";
+import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "~/components/ui/dialog";
+import { Input } from "~/components/ui/input";
+import { Label as FieldLabel } from "~/components/ui/label";
+import { Switch } from "~/components/ui/switch";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "~/components/ui/tabs";
+import { apiFetch, apiFileUrl, queryKeys } from "~/lib/api";
+import { settingsKey, useSettings } from "~/lib/compose-store";
+import { DevicePanel } from "./DevicePanel";
+
+export type SettingsTab = "general" | "vacation" | "filters" | "device";
+
+/** The static demo has no service worker or push. */
+const showDevice = !import.meta.env.VITE_DEMO;
+
+interface SettingsDialogProps {
+	mailboxId: string;
+	address: string;
+	labels: Label[] | undefined;
+	open: boolean;
+	onOpenChange: (open: boolean) => void;
+	/** Tab to show when the dialog opens. */
+	tab?: SettingsTab;
+	/** Prefills the new-filter form (from "Create filter" in search). */
+	filterQuery?: string;
+	/** A read-only delegate sees only their own device settings. */
+	readOnly?: boolean;
+}
+
+const textareaClass =
+	"w-full resize-y rounded-md border bg-transparent px-3 py-2 text-sm shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50";
+
+const pad = (n: number) => String(n).padStart(2, "0");
+const toDay = (ms: number | null) => {
+	if (ms === null) return "";
+	const d = new Date(ms);
+	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+};
+/** First and last moment of a local calendar day. */
+const dayStart = (day: string) => (day ? new Date(`${day}T00:00:00`).getTime() : null);
+const dayEnd = (day: string) => (day ? new Date(`${day}T23:59:59.999`).getTime() : null);
+
+const filtersKey = (mailboxId: string) => [...queryKeys.mailbox(mailboxId), "filters"] as const;
+
+/** Per-mailbox settings: writing, the vacation responder and filters. */
+export function SettingsDialog({ mailboxId, address, labels, open, onOpenChange, tab = "general", filterQuery, readOnly = false }: SettingsDialogProps) {
+	const { data } = useSettings(mailboxId);
+	const queryClient = useQueryClient();
+	const [current, setCurrent] = useState<SettingsTab>(tab);
+	const [signature, setSignature] = useState("");
+	const [undoSendSeconds, setUndoSendSeconds] = useState(5);
+	const [spamFilter, setSpamFilter] = useState(true);
+	const [vacation, setVacation] = useState<VacationSettings | null>(null);
+	const [firstDay, setFirstDay] = useState("");
+	const [lastDay, setLastDay] = useState("");
+	const [saving, setSaving] = useState(false);
+
+	useEffect(() => {
+		if (open) setCurrent(readOnly ? "device" : tab);
+	}, [open, tab, readOnly]);
+
+	useEffect(() => {
+		if (!open || !data) return;
+		setSignature(data.signature);
+		setUndoSendSeconds(data.undoSendSeconds);
+		setSpamFilter(data.spamFilter ?? true);
+		setVacation(data.vacation);
+		setFirstDay(toDay(data.vacation.startAt));
+		setLastDay(toDay(data.vacation.endAt));
+	}, [open, data]);
+
+	const vacationError =
+		vacation?.enabled && !vacation.message.trim()
+			? "Write a message to turn the responder on."
+			: firstDay && lastDay && firstDay > lastDay
+				? "The last day is before the first day."
+				: null;
+
+	const submit = async (e: React.FormEvent) => {
+		e.preventDefault();
+		if (!vacation || vacationError) return;
+		setSaving(true);
+		try {
+			const saved = await apiFetch<MailboxSettings>(`/mailboxes/${mailboxId}/settings`, {
+				method: "PATCH",
+				body: JSON.stringify({
+					signature,
+					undoSendSeconds,
+					spamFilter,
+					vacation: { ...vacation, startAt: dayStart(firstDay), endAt: dayEnd(lastDay) },
+				}),
+			});
+			queryClient.setQueryData(settingsKey(mailboxId), saved);
+			toast("Settings saved.");
+			onOpenChange(false);
+		} catch (err) {
+			toast.error(`Couldn't save settings: ${(err as Error).message}`);
+		} finally {
+			setSaving(false);
+		}
+	};
+
+	const setVac = <K extends keyof VacationSettings>(key: K, value: VacationSettings[K]) => setVacation((v) => (v ? { ...v, [key]: value } : v));
+
+	return (
+		<Dialog open={open} onOpenChange={onOpenChange}>
+			<DialogContent className="max-h-[calc(100dvh-2rem)] overflow-y-auto sm:max-w-2xl">
+				<DialogHeader>
+					<DialogTitle>Settings</DialogTitle>
+					<DialogDescription>
+						{current === "device"
+							? `For ${address}, in this browser only.`
+							: readOnly
+								? `For ${address}. This mailbox is read-only for you.`
+								: `For ${address}. Everyone with access to this mailbox shares them.`}
+					</DialogDescription>
+				</DialogHeader>
+				<Tabs value={current} onValueChange={(v) => setCurrent(v as SettingsTab)}>
+					<TabsList>
+						{!readOnly && <TabsTrigger value="general">General</TabsTrigger>}
+						{!readOnly && <TabsTrigger value="vacation">Vacation</TabsTrigger>}
+						{!readOnly && <TabsTrigger value="filters">Filters</TabsTrigger>}
+						{showDevice && <TabsTrigger value="device">This device</TabsTrigger>}
+					</TabsList>
+
+					{current !== "filters" && current !== "device" && (
+						<form id="settings-form" onSubmit={submit} className="contents">
+							<TabsContent value="general" className="grid gap-5 pt-3">
+								<div className="grid gap-2">
+									<FieldLabel htmlFor="signature">Signature</FieldLabel>
+									<textarea
+										id="signature"
+										rows={5}
+										maxLength={10_000}
+										value={signature}
+										onChange={(e) => setSignature(e.target.value)}
+										placeholder={"Jane Doe\nExample Inc."}
+										className={textareaClass}
+									/>
+									<p className="text-xs text-muted-foreground">Added below new messages and replies, after a "-- " line.</p>
+								</div>
+								<div className="grid gap-2">
+									<FieldLabel htmlFor="undo-send">Undo send</FieldLabel>
+									<div className="flex items-center gap-2 text-sm">
+										<span>Send cancellation period:</span>
+										<select
+											id="undo-send"
+											value={undoSendSeconds}
+											onChange={(e) => setUndoSendSeconds(Number(e.target.value))}
+											className="h-8 rounded-md border bg-transparent px-2 text-sm"
+										>
+											{UNDO_SEND_CHOICES.map((s) => (
+												<option key={s} value={s}>
+													{s === 0 ? "Off" : `${s} seconds`}
+												</option>
+											))}
+										</select>
+									</div>
+								</div>
+								<SpamSection mailboxId={mailboxId} enabled={spamFilter} onEnabledChange={setSpamFilter} />
+								<StorageSection mailboxId={mailboxId} />
+							</TabsContent>
+
+							<TabsContent value="vacation" className="grid gap-4 pt-3">
+								{vacation && (
+									<>
+										<label className="flex items-center justify-between gap-4 text-sm">
+											<span>
+												<span className="font-medium">Vacation responder</span>
+												<span className="block text-xs text-muted-foreground">
+													Replies automatically to people who write to you, at most once every 4 days each.
+												</span>
+											</span>
+											<Switch checked={vacation.enabled} onCheckedChange={(c) => setVac("enabled", c)} aria-label="Vacation responder" />
+										</label>
+										<div className="grid gap-3 sm:grid-cols-2">
+											<div className="grid gap-1.5">
+												<FieldLabel htmlFor="vacation-first">First day</FieldLabel>
+												<Input id="vacation-first" type="date" value={firstDay} onChange={(e) => setFirstDay(e.target.value)} />
+											</div>
+											<div className="grid gap-1.5">
+												<FieldLabel htmlFor="vacation-last">Last day (optional)</FieldLabel>
+												<Input id="vacation-last" type="date" value={lastDay} min={firstDay || undefined} onChange={(e) => setLastDay(e.target.value)} />
+											</div>
+										</div>
+										<div className="grid gap-1.5">
+											<FieldLabel htmlFor="vacation-subject">Subject</FieldLabel>
+											<Input
+												id="vacation-subject"
+												maxLength={500}
+												value={vacation.subject}
+												placeholder="Re: their subject"
+												onChange={(e) => setVac("subject", e.target.value)}
+											/>
+										</div>
+										<div className="grid gap-1.5">
+											<FieldLabel htmlFor="vacation-message">Message</FieldLabel>
+											<textarea
+												id="vacation-message"
+												rows={6}
+												maxLength={10_000}
+												value={vacation.message}
+												onChange={(e) => setVac("message", e.target.value)}
+												placeholder="I'm away until Monday and will reply when I'm back."
+												className={textareaClass}
+											/>
+										</div>
+										<label className="flex items-center gap-2 text-sm">
+											<Checkbox checked={vacation.contactsOnly} onCheckedChange={(c) => setVac("contactsOnly", c === true)} />
+											Only send a response to my contacts and people I've written to
+										</label>
+										{vacationError && (
+											<p role="alert" className="text-sm text-destructive">
+												{vacationError}
+											</p>
+										)}
+									</>
+								)}
+							</TabsContent>
+						</form>
+					)}
+
+					<TabsContent value="filters" className="pt-3">
+						<FiltersPanel mailboxId={mailboxId} labels={labels} initialQuery={filterQuery} />
+					</TabsContent>
+					{showDevice && (
+						<TabsContent value="device">
+							<DevicePanel mailboxId={mailboxId} address={address} />
+						</TabsContent>
+					)}
+				</Tabs>
+
+				{current !== "filters" && current !== "device" ? (
+					<DialogFooter>
+						<Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+							Cancel
+						</Button>
+						<Button type="submit" form="settings-form" disabled={saving || !data || !!vacationError}>
+							Save changes
+						</Button>
+					</DialogFooter>
+				) : (
+					<DialogFooter>
+						<Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>
+							Close
+						</Button>
+					</DialogFooter>
+				)}
+			</DialogContent>
+		</Dialog>
+	);
+}
+
+function formatBytes(n: number): string {
+	const units = ["bytes", "KB", "MB", "GB", "TB"];
+	let i = 0;
+	while (n >= 1024 && i < units.length - 1) {
+		n /= 1024;
+		i++;
+	}
+	return `${i === 0 ? n : n.toFixed(n < 10 ? 1 : 0)} ${units[i]}`;
+}
+
+/** Spam filtering and the senders this mailbox blocks. */
+function SpamSection({ mailboxId, enabled, onEnabledChange }: { mailboxId: string; enabled: boolean; onEnabledChange: (on: boolean) => void }) {
+	const queryClient = useQueryClient();
+	const key = [...queryKeys.mailbox(mailboxId), "blocked-senders"] as const;
+	const blocked = useQuery({
+		queryKey: key,
+		queryFn: () => apiFetch<BlockedSender[]>(`/mailboxes/${mailboxId}/blocked-senders`),
+	});
+	const [value, setValue] = useState("");
+	const add = useMutation({
+		mutationFn: (v: string) =>
+			apiFetch<BlockedSender>(`/mailboxes/${mailboxId}/blocked-senders`, { method: "POST", body: JSON.stringify({ value: v }) }),
+		onSuccess: (sender) => {
+			toast(`${sender.value} blocked.`);
+			setValue("");
+			void queryClient.invalidateQueries({ queryKey: key });
+		},
+		onError: (err) => toast.error(`Couldn't block the sender: ${err.message}`),
+	});
+	const remove = useMutation({
+		mutationFn: (id: string) => apiFetch<void>(`/mailboxes/${mailboxId}/blocked-senders/${id}`, { method: "DELETE" }),
+		onSuccess: () => {
+			toast("Sender unblocked.");
+			void queryClient.invalidateQueries({ queryKey: key });
+		},
+		onError: (err) => toast.error(`Couldn't unblock the sender: ${err.message}`),
+	});
+
+	return (
+		<section className="grid gap-3" aria-labelledby="spam-heading">
+			<h3 id="spam-heading" className="text-sm font-medium">
+				Spam
+			</h3>
+			<label className="flex items-center justify-between gap-4 text-sm">
+				<span>
+					<span className="font-medium">Move suspicious mail to Spam</span>
+					<span className="block text-xs text-muted-foreground">
+						Mail from senders that fail SPF, DKIM and DMARC checks goes to Spam instead of the Inbox.
+					</span>
+				</span>
+				<Switch checked={enabled} onCheckedChange={onEnabledChange} aria-label="Move suspicious mail to Spam" />
+			</label>
+			<div className="grid gap-2">
+				<p className="text-sm font-medium">Blocked senders</p>
+				{blocked.isPending ? (
+					<p className="text-sm text-muted-foreground">Loading…</p>
+				) : blocked.isError ? (
+					<p className="text-sm text-destructive">Couldn't load blocked senders: {blocked.error.message}</p>
+				) : blocked.data.length === 0 ? (
+					<p className="text-sm text-muted-foreground">Nobody is blocked. Mail from blocked senders goes to Spam.</p>
+				) : (
+					<ul className="divide-y rounded-md border">
+						{blocked.data.map((b) => (
+							<li key={b.id} className="flex items-center gap-2 px-3 py-1.5 text-sm">
+								<ShieldAlert className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+								<span className="min-w-0 flex-1 truncate font-mono text-xs">
+									{b.value}
+									{b.kind === "domain" && <span className="ml-1 font-sans text-muted-foreground">(whole domain)</span>}
+								</span>
+								<Button variant="ghost" size="icon-sm" aria-label={`Unblock ${b.value}`} onClick={() => remove.mutate(b.id)} disabled={remove.isPending}>
+									<Trash2 className="size-4" />
+								</Button>
+							</li>
+						))}
+					</ul>
+				)}
+				<div className="flex items-center gap-2">
+					<Input
+						aria-label="Address or domain to block"
+						placeholder="person@example.com or example.com"
+						value={value}
+						onChange={(e) => setValue(e.target.value)}
+						onKeyDown={(e) => {
+							if (e.key === "Enter") {
+								e.preventDefault();
+								if (value.trim()) add.mutate(value.trim());
+							}
+						}}
+						className="h-8 max-w-sm"
+					/>
+					<Button type="button" variant="outline" size="sm" disabled={!value.trim() || add.isPending} onClick={() => add.mutate(value.trim())}>
+						Block
+					</Button>
+				</div>
+			</div>
+		</section>
+	);
+}
+
+/** How much the mailbox holds, and a full export as an mbox file. */
+function StorageSection({ mailboxId }: { mailboxId: string }) {
+	const usage = useQuery({
+		queryKey: [...queryKeys.mailbox(mailboxId), "usage"],
+		queryFn: () => apiFetch<MailboxUsage>(`/mailboxes/${mailboxId}/usage`),
+	});
+	const percent = usage.data ? Math.min(100, (usage.data.databaseBytes / usage.data.databaseLimitBytes) * 100) : 0;
+	return (
+		<section className="grid gap-2" aria-labelledby="storage-heading">
+			<h3 id="storage-heading" className="text-sm font-medium">
+				Storage
+			</h3>
+			{usage.data ? (
+				<>
+					<p className="text-sm text-muted-foreground">
+						{usage.data.messages.toLocaleString()} message{usage.data.messages === 1 ? "" : "s"},{" "}
+						{formatBytes(usage.data.messageBytes)}. Index and metadata: {formatBytes(usage.data.databaseBytes)} of{" "}
+						{formatBytes(usage.data.databaseLimitBytes)}.
+					</p>
+					<div
+						className="h-1.5 overflow-hidden rounded-full bg-muted"
+						role="progressbar"
+						aria-label="Mailbox database used"
+						aria-valuenow={Math.round(percent)}
+						aria-valuemin={0}
+						aria-valuemax={100}
+					>
+						<div className={percent > 90 ? "h-full bg-destructive" : "h-full bg-primary"} style={{ width: `${Math.max(percent, 1)}%` }} />
+					</div>
+				</>
+			) : (
+				<p className="text-sm text-muted-foreground">{usage.isError ? "Couldn't load usage." : "Loading…"}</p>
+			)}
+			<div>
+				<Button variant="outline" size="sm" asChild>
+					<a href={apiFileUrl(`/mailboxes/${mailboxId}/export.mbox`)} download>
+						<Download aria-hidden /> Download all mail (.mbox)
+					</a>
+				</Button>
+			</div>
+			<p className="text-xs text-muted-foreground">
+				Every message except unsent drafts, with its labels, in a file Thunderbird, Apple Mail and most mail tools can import.
+			</p>
+		</section>
+	);
+}
+
+const NO_ACTIONS: FilterActions = { archive: false, markRead: false, star: false, important: false, trash: false, labelId: null };
+
+function describeActions(a: FilterActions, labels: Label[] | undefined): string {
+	const parts: string[] = [];
+	if (a.archive) parts.push("Skip the Inbox");
+	if (a.markRead) parts.push("Mark as read");
+	if (a.star) parts.push("Star it");
+	if (a.important) parts.push("Mark as important");
+	if (a.labelId) parts.push(`Apply label "${labels?.find((l) => l.id === a.labelId)?.name ?? "deleted label"}"`);
+	if (a.trash) parts.push("Delete it");
+	return parts.join(", ");
+}
+
+function FiltersPanel({ mailboxId, labels, initialQuery }: { mailboxId: string; labels: Label[] | undefined; initialQuery?: string }) {
+	const queryClient = useQueryClient();
+	const filters = useQuery({
+		queryKey: filtersKey(mailboxId),
+		queryFn: () => apiFetch<MailFilter[]>(`/mailboxes/${mailboxId}/filters`),
+	});
+	const [query, setQuery] = useState(initialQuery ?? "");
+	const [actions, setActions] = useState<FilterActions>(NO_ACTIONS);
+	const [applyToExisting, setApplyToExisting] = useState(false);
+	useEffect(() => {
+		if (initialQuery !== undefined) setQuery(initialQuery);
+	}, [initialQuery]);
+
+	const userLabels = labels?.filter((l) => l.type === "user") ?? [];
+	const anyAction = actions.archive || actions.markRead || actions.star || actions.important || actions.trash || !!actions.labelId;
+	const set = <K extends keyof FilterActions>(key: K, value: FilterActions[K]) => setActions((a) => ({ ...a, [key]: value }));
+
+	const create = useMutation({
+		mutationFn: () =>
+			apiFetch<{ filter: MailFilter; applied: number }>(`/mailboxes/${mailboxId}/filters`, {
+				method: "POST",
+				body: JSON.stringify({ query: query.trim(), actions, applyToExisting }),
+			}),
+		onSuccess: ({ applied }) => {
+			toast(applyToExisting ? `Filter created and applied to ${applied} conversation${applied === 1 ? "" : "s"}.` : "Filter created.");
+			setQuery("");
+			setActions(NO_ACTIONS);
+			setApplyToExisting(false);
+			void queryClient.invalidateQueries({ queryKey: filtersKey(mailboxId) });
+			if (applyToExisting) void queryClient.invalidateQueries({ queryKey: [...queryKeys.mailbox(mailboxId), "threads"] });
+		},
+		onError: (err) => toast.error(`Couldn't create the filter: ${err.message}`),
+	});
+	const remove = useMutation({
+		mutationFn: (id: string) => apiFetch<void>(`/mailboxes/${mailboxId}/filters/${id}`, { method: "DELETE" }),
+		onSuccess: () => {
+			toast("Filter deleted.");
+			void queryClient.invalidateQueries({ queryKey: filtersKey(mailboxId) });
+		},
+		onError: (err) => toast.error(`Couldn't delete the filter: ${err.message}`),
+	});
+
+	return (
+		<div className="grid gap-6">
+			<section className="grid gap-2" aria-labelledby="filters-existing">
+				<h3 id="filters-existing" className="text-sm font-medium">
+					Filters for incoming mail
+				</h3>
+				{filters.isPending ? (
+					<p className="text-sm text-muted-foreground">Loading…</p>
+				) : filters.isError ? (
+					<p className="text-sm text-destructive">Couldn't load filters: {filters.error.message}</p>
+				) : filters.data.length === 0 ? (
+					<p className="text-sm text-muted-foreground">No filters yet.</p>
+				) : (
+					<ul className="divide-y rounded-md border">
+						{filters.data.map((f) => (
+							<li key={f.id} className="flex items-center gap-3 px-3 py-2 text-sm">
+								<div className="min-w-0 flex-1">
+									<p className="truncate font-mono text-xs">{f.query}</p>
+									<p className="truncate text-muted-foreground">{describeActions(f.actions, labels)}</p>
+								</div>
+								<Button
+									variant="ghost"
+									size="icon-sm"
+									aria-label={`Delete filter ${f.query}`}
+									disabled={remove.isPending}
+									onClick={() => remove.mutate(f.id)}
+								>
+									<Trash2 className="size-4" />
+								</Button>
+							</li>
+						))}
+					</ul>
+				)}
+			</section>
+
+			<form
+				className="grid gap-3"
+				aria-labelledby="filters-new"
+				onSubmit={(e) => {
+					e.preventDefault();
+					if (query.trim() && anyAction) create.mutate();
+				}}
+			>
+				<h3 id="filters-new" className="text-sm font-medium">
+					Create a new filter
+				</h3>
+				<div className="grid gap-1.5">
+					<FieldLabel htmlFor="filter-query">Matches</FieldLabel>
+					<Input
+						id="filter-query"
+						value={query}
+						maxLength={1000}
+						placeholder="from:news@example.com has:attachment"
+						className="font-mono text-xs"
+						onChange={(e) => setQuery(e.target.value)}
+					/>
+					<p className="text-xs text-muted-foreground">Uses the same syntax as search. Applies to new mail as it arrives.</p>
+				</div>
+				<fieldset className="grid gap-2 text-sm">
+					<legend className="mb-1 text-sm">When a message arrives that matches:</legend>
+					{(
+						[
+							["archive", "Skip the Inbox (Archive it)"],
+							["markRead", "Mark as read"],
+							["star", "Star it"],
+							["important", "Mark as important"],
+							["trash", "Delete it"],
+						] as const
+					).map(([key, text]) => (
+						<label key={key} className="flex items-center gap-2">
+							<Checkbox checked={actions[key]} onCheckedChange={(c) => set(key, c === true)} />
+							{text}
+						</label>
+					))}
+					<label className="flex items-center gap-2">
+						<Checkbox
+							checked={!!actions.labelId}
+							disabled={!userLabels.length}
+							onCheckedChange={(c) => set("labelId", c === true ? (userLabels[0]?.id ?? null) : null)}
+						/>
+						Apply the label:
+						<select
+							aria-label="Label to apply"
+							value={actions.labelId ?? ""}
+							disabled={!userLabels.length}
+							onChange={(e) => set("labelId", e.target.value || null)}
+							className="h-7 rounded-md border bg-transparent px-2 text-sm"
+						>
+							<option value="">{userLabels.length ? "Choose label…" : "No labels yet"}</option>
+							{userLabels.map((l) => (
+								<option key={l.id} value={l.id}>
+									{l.name}
+								</option>
+							))}
+						</select>
+					</label>
+				</fieldset>
+				<label className="flex items-center gap-2 text-sm">
+					<Checkbox checked={applyToExisting} onCheckedChange={(c) => setApplyToExisting(c === true)} />
+					Also apply filter to matching conversations
+				</label>
+				<div>
+					<Button type="submit" disabled={!query.trim() || !anyAction || create.isPending}>
+						Create filter
+					</Button>
+				</div>
+			</form>
+		</div>
+	);
+}

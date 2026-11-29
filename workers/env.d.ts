@@ -1,0 +1,23 @@
+// Secrets aren't in wrangler.jsonc, so `wrangler types` only sees them when a .dev.vars defines
+// them. Declaring them here keeps the Env type the same everywhere; at runtime an unset secret
+// is undefined, which the code treats like an empty string.
+interface CfwMailboxSecrets {
+	ACCESS_TEAM_DOMAIN: string;
+	ACCESS_AUD: string;
+	ADMIN_EMAILS: string;
+	DEV_USER_EMAIL: string;
+	/** Encrypts users' AI provider keys at rest. Any long random string. */
+	ENCRYPTION_KEY: string;
+	/** Optional bearer token for the MCP endpoint (`/mcp`). */
+	MCP_TOKEN: string;
+	/** Optional email the MCP token acts as. Defaults to the first admin. */
+	MCP_USER_EMAIL: string;
+	/** Optional URL for plus-addressed replies. Unset: no webhook is sent. */
+	REPLY_WEBHOOK_URL: string;
+	/** Optional bearer token sent with each reply-webhook request. */
+	REPLY_WEBHOOK_SECRET: string;
+}
+interface Env extends CfwMailboxSecrets {}
+declare namespace Cloudflare {
+	interface Env extends CfwMailboxSecrets {}
+}
